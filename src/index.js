@@ -31,7 +31,7 @@ app.get('/health', async (req, res) => {
     timestamp: new Date().toISOString(),
     services: {
       ocr: !!process.env.GOOGLE_CLOUD_VISION_API_KEY,
-      faceMatch: !!(process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY),
+      faceMatch: !!(process.env.FACEPP_API_KEY && process.env.FACEPP_API_SECRET),
       storage: !!process.env.CLOUDINARY_API_KEY,
     },
     storage: null,

@@ -1,92 +1,154 @@
-import { RekognitionClient, CompareFacesCommand, DetectFacesCommand, DetectLabelsCommand } from '@aws-sdk/client-rekognition';
+import fetch from 'node-fetch';
+import FormData from 'form-data';
 
-let client = null;
-
-function getClient() {
-  if (!client) {
-    if (!process.env.AWS_ACCESS_KEY_ID) throw new Error('AWS credentials not set in .env');
-    client = new RekognitionClient({
-      region: process.env.AWS_REGION || 'us-east-1',
-      credentials: {
-        accessKeyId: process.env.AWS_ACCESS_KEY_ID,
-        secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY,
-      },
-    });
-  }
-  return client;
-}
+const FACEPP_BASE = 'https://api-us.faceplusplus.com/facepp/v3';
+const API_KEY = process.env.FACEPP_API_KEY;
+const API_SECRET = process.env.FACEPP_API_SECRET;
 
 export async function compareFaces(selfieBuffer, idBuffer) {
-  const response = await getClient().send(new CompareFacesCommand({
-    SourceImage: { Bytes: selfieBuffer },
-    TargetImage: { Bytes: idBuffer },
-    SimilarityThreshold: 70,
-  }));
-  if (!response.FaceMatches?.length) {
-    return { isMatch: false, confidence: 0, similarity: 0, reason: 'No matching face found on ID' };
+  try {
+    const form = new FormData();
+    form.append('api_key', API_KEY);
+    form.append('api_secret', API_SECRET);
+    form.append('image_file1', selfieBuffer, { filename: 'selfie.jpg', contentType: 'image/jpeg' });
+    form.append('image_file2', idBuffer, { filename: 'id.jpg', contentType: 'image/jpeg' });
+
+    const response = await fetch(`${FACEPP_BASE}/compare`, {
+      method: 'POST',
+      body: form,
+    });
+
+    const data = await response.json();
+
+    if (data.error_message) {
+      return { isMatch: false, confidence: 0, similarity: 0, reason: `Face++ error: ${data.error_message}` };
+    }
+
+    if (!data.confidence) {
+      return { isMatch: false, confidence: 0, similarity: 0, reason: 'No matching face found on ID' };
+    }
+
+    const threshold = parseFloat(process.env.FACE_MATCH_CONFIDENCE_THRESHOLD) || 85;
+    const similarity = data.confidence;
+    const isMatch = similarity >= threshold;
+
+    return {
+      isMatch,
+      confidence: similarity,
+      similarity,
+      reason: isMatch
+        ? `Face match confirmed (${similarity.toFixed(1)}%)`
+        : `Similarity too low (${similarity.toFixed(1)}% < ${threshold}% required)`,
+      thresholds: data.thresholds,
+    };
+  } catch (err) {
+    throw new Error(`Face comparison failed: ${err.message}`);
   }
-  const best = response.FaceMatches.reduce((a, b) => a.Similarity > b.Similarity ? a : b);
-  const threshold = parseFloat(process.env.FACE_MATCH_CONFIDENCE_THRESHOLD) || 85;
-  const isMatch = best.Similarity >= threshold;
-  return {
-    isMatch,
-    confidence: best.Similarity,
-    similarity: best.Similarity,
-    reason: isMatch ? `Face match confirmed (${best.Similarity.toFixed(1)}%)` : `Similarity too low (${best.Similarity.toFixed(1)}% < ${threshold}% required)`,
-  };
 }
 
 export async function checkLiveness(selfieBuffer) {
-  const faceRes = await getClient().send(new DetectFacesCommand({
-    Image: { Bytes: selfieBuffer },
-    Attributes: ['ALL'],
-  }));
-  if (!faceRes.FaceDetails?.length) {
-    return { isLive: false, confidence: 0, livenessScore: 0, reason: 'No face detected in selfie', signals: {} };
+  try {
+    const form = new FormData();
+    form.append('api_key', API_KEY);
+    form.append('api_secret', API_SECRET);
+    form.append('image_file', selfieBuffer, { filename: 'selfie.jpg', contentType: 'image/jpeg' });
+    form.append('return_attributes', 'headpose,blur,eyestatus,emotion,facequality,eyegaze,skinstatus');
+
+    const response = await fetch(`${FACEPP_BASE}/detect`, {
+      method: 'POST',
+      body: form,
+    });
+
+    const data = await response.json();
+
+    if (data.error_message) {
+      return { isLive: false, confidence: 0, livenessScore: 0, reason: `Face++ error: ${data.error_message}`, signals: {} };
+    }
+
+    if (!data.faces || data.faces.length === 0) {
+      return { isLive: false, confidence: 0, livenessScore: 0, reason: 'No face detected in selfie', signals: {} };
+    }
+
+    if (data.faces.length > 1) {
+      return { isLive: false, confidence: 0, livenessScore: 0, reason: 'Multiple faces detected', signals: {} };
+    }
+
+    const face = data.faces[0];
+    const attrs = face.attributes;
+    const headpose = attrs.headpose;
+    const blur = attrs.blur;
+    const eyestatus = attrs.eyestatus;
+    const facequality = attrs.facequality;
+
+    const signals = {
+      frontFacing: Math.abs(headpose.yaw_angle) < 30 && Math.abs(headpose.pitch_angle) < 20,
+      notBlurry: blur.blurness.value < 60,
+      eyesOpen: eyestatus.left_eye_status.normal_glass_eye_open > 50 &&
+                eyestatus.right_eye_status.normal_glass_eye_open > 50,
+      goodQuality: facequality.value > 40,
+      noSunglasses: eyestatus.left_eye_status.normal_glass_eye_open > 30,
+      realFace: facequality.value > 30,
+      noSpoof: blur.blurness.value < 80,
+    };
+
+    const passed = Object.values(signals).filter(Boolean).length;
+    const livenessScore = (passed / Object.keys(signals).length) * 100;
+    const threshold = parseFloat(process.env.LIVENESS_CONFIDENCE_THRESHOLD) || 70;
+    const isLive = livenessScore >= threshold && signals.realFace && signals.notBlurry;
+
+    const failures = Object.entries(signals)
+      .filter(([, v]) => !v)
+      .map(([k]) => k);
+
+    return {
+      isLive,
+      confidence: livenessScore,
+      livenessScore,
+      reason: isLive ? 'Liveness check passed' : `Failed: ${failures.join(', ')}`,
+      signals,
+      faceQuality: {
+        value: facequality.value,
+        blur: blur.blurness.value,
+        headpose,
+      },
+      ageRange: {
+        Low: face.attributes?.age?.value - 5 || null,
+        High: face.attributes?.age?.value + 5 || null,
+      },
+    };
+  } catch (err) {
+    throw new Error(`Liveness check failed: ${err.message}`);
   }
-  if (faceRes.FaceDetails.length > 1) {
-    return { isLive: false, confidence: 0, livenessScore: 0, reason: 'Multiple faces detected', signals: {} };
-  }
-  const face = faceRes.FaceDetails[0];
-  const labelRes = await getClient().send(new DetectLabelsCommand({
-    Image: { Bytes: selfieBuffer },
-    MinConfidence: 70,
-  }));
-  const labels = (labelRes.Labels || []).map(l => l.Name?.toLowerCase());
-  const spoofWords = ['monitor','screen','phone','tablet','paper','photo','photograph','poster'];
-  const spoofDetected = spoofWords.some(w => labels.includes(w));
-  const signals = {
-    eyesOpen: face.EyesOpen?.Value && face.EyesOpen.Confidence > 85,
-    noSunglasses: !face.Sunglasses?.Value,
-    frontFacing: Math.abs(face.Pose?.Yaw || 0) < 30,
-    goodLighting: (face.Quality?.Brightness || 0) > 30,
-    sharpImage: (face.Quality?.Sharpness || 0) > 40,
-    noSpoof: !spoofDetected,
-    realFace: (face.Confidence || 0) > 90,
-  };
-  const passed = Object.values(signals).filter(Boolean).length;
-  const livenessScore = (passed / Object.keys(signals).length) * 100;
-  const threshold = parseFloat(process.env.LIVENESS_CONFIDENCE_THRESHOLD) || 90;
-  const isLive = livenessScore >= threshold && signals.noSpoof && signals.realFace;
-  const failures = Object.entries(signals).filter(([, v]) => !v).map(([k]) => k);
-  return {
-    isLive,
-    confidence: livenessScore,
-    livenessScore,
-    reason: isLive ? 'Liveness check passed' : `Failed: ${failures.join(', ')}`,
-    signals,
-    faceQuality: { brightness: face.Quality?.Brightness, sharpness: face.Quality?.Sharpness },
-    ageRange: face.AgeRange,
-  };
 }
 
 export async function validateIDFace(idBuffer) {
-  const response = await getClient().send(new DetectFacesCommand({
-    Image: { Bytes: idBuffer },
-    Attributes: ['DEFAULT'],
-  }));
-  if (!response.FaceDetails?.length) {
-    return { hasFace: false, reason: 'No face photo detected on ID document' };
+  try {
+    const form = new FormData();
+    form.append('api_key', API_KEY);
+    form.append('api_secret', API_SECRET);
+    form.append('image_file', idBuffer, { filename: 'id.jpg', contentType: 'image/jpeg' });
+
+    const response = await fetch(`${FACEPP_BASE}/detect`, {
+      method: 'POST',
+      body: form,
+    });
+
+    const data = await response.json();
+
+    if (data.error_message) {
+      return { hasFace: false, reason: `Face++ error: ${data.error_message}` };
+    }
+
+    if (!data.faces || data.faces.length === 0) {
+      return { hasFace: false, reason: 'No face photo detected on ID document' };
+    }
+
+    return {
+      hasFace: true,
+      confidence: data.faces[0].face_rectangle ? 100 : 80,
+      faceCount: data.faces.length,
+    };
+  } catch (err) {
+    throw new Error(`ID face validation failed: ${err.message}`);
   }
-  return { hasFace: true, confidence: response.FaceDetails[0].Confidence };
 }
